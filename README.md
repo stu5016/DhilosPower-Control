@@ -8,7 +8,7 @@ DhilosPower 行動電源的**非官方**藍牙控制工具，有網頁版和 And
 |---|---|
 | 網頁版 | <https://stu5016.github.io/DhilosPower-Control/> |
 | 示範模式（不需要裝置） | <https://stu5016.github.io/DhilosPower-Control/?demo=1> |
-| Android App（v0.3.0） | [下載 APK](https://github.com/stu5016/DhilosPower-Control/raw/main/release/DhilosControl-debug.apk) |
+| Android App（v0.4.0） | [下載 APK](https://github.com/stu5016/DhilosPower-Control/raw/main/release/DhilosControl-debug.apk) |
 | 藍牙協議 | [BLE_Protocol.md](BLE_Protocol.md) |
 
 > 本專案與原廠無任何關係。協議內容由原 App 反編譯推導而來，未經原廠確認，使用風險自負。
@@ -84,14 +84,14 @@ go run web/serve.go -dir web
 需要 JDK 17 與 Android SDK（`platforms;android-34`、`build-tools;34.0.0`），不需要 Gradle。Windows 請在 Git Bash 執行：
 
 ```bash
-VERSION_CODE=4 VERSION_NAME=0.4.0 \
+VERSION_CODE=5 VERSION_NAME=0.5.0 \
 JAVA_HOME=/path/to/jdk17 ANDROID_SDK=/path/to/android-sdk \
 bash android/build.sh
 ```
 
 產出在 `android/build/DhilosPower-debug.apk`。
 
-- `VERSION_CODE` 不能比手機上已安裝的版本小，否則無法覆蓋安裝。v0.3.0 是 `3`，沒指定時預設為 `1`。
+- `VERSION_CODE` 不能比手機上已安裝的版本小，否則無法覆蓋安裝。v0.4.0 是 `4`，沒指定時預設為 `1`。
 - 第一次建置會在 `~/.android/dhilos-debug.keystore` 產生簽章金鑰。自己建置的 APK 與這裡提供的簽章不同，要先移除原本的 App 才能安裝。
 
 ### 專案結構

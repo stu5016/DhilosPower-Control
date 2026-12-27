@@ -682,12 +682,17 @@ class MockLink {
 }
 
 // ---------- 指令佇列：一次只送一條，等到回應再送下一條 ----------
+const WRITE_MS = 10000; // 寫入一直沒有結果時放棄
+const LATE_MS = 1500;   // 逾時後再等多久，讓遲到的回應先到
+const replyType = tx => tx[0] === 0xF6 ? tx[3] : tx[0] === 0xC5 ? 0x25 : tx[0] === 0xC4 ? 0x21 : null;
 class Device {
   constructor(link) {
     this.link = link;
     this.chain = Promise.resolve();
     this.pending = null;
     this.waiters = new Set();
+    this.late = null;    // 上一條逾時後，正在等著丟掉的遲到回應
+    this.closed = false;
     link.onPacket = d => this.rx(d);
   }
   rx(d) {
@@ -698,12 +703,18 @@ class Device {
     for (const w of this.waiters) {
       if (d[0] === w.type) { this.waiters.delete(w); clearTimeout(w.timer); w.resolve(d); claimed = true; }
     }
+    const l = this.late;
+    if (l && d[0] === l.type) {
+      claimed = true;
+      clearTimeout(l.timer);
+      l.timer = setTimeout(l.done, 350); // 可能分好幾包，安靜一下才算收完
+    }
     const p = this.pending;
     if (p && (p.expect === null || d[0] === p.expect)) {
       claimed = true;
       p.packets.push(d);
-      if (!p.multi && p.expect !== null) this.finish();
-      else { clearTimeout(p.idle); p.idle = setTimeout(() => this.finish(), p.idleMs || 350); }
+      if (!p.multi && p.expect !== null) this.finish(p);
+      else { clearTimeout(p.idle); p.idle = setTimeout(() => this.finish(p), p.idleMs || 350); }
     }
     if (!claimed && this.onStray) this.onStray(d);
   }
@@ -718,31 +729,57 @@ class Device {
     });
     return { promise, cancel: () => { if (this.waiters.delete(w)) { clearTimeout(w.timer); w.resolve(undefined); } } };
   }
+  // 斷線：結束所有等待，之後排隊的指令一律失敗，不會送到下一次連線
   abort() {
+    this.closed = true;
     for (const w of this.waiters) { clearTimeout(w.timer); w.resolve(false); }
     this.waiters.clear();
+    if (this.pending) this.finish(this.pending);
+    if (this.late) { clearTimeout(this.late.timer); this.late.done(); }
   }
-  finish() {
-    const p = this.pending;
-    if (!p) return;
-    this.pending = null;
+  finish(p) {
     clearTimeout(p.timer); clearTimeout(p.idle);
-    setTimeout(() => p.resolve(p.packets), 80);
+    if (this.pending === p) this.pending = null;
+    p.done = true;
+    p.resolve();
+  }
+  // 寫入成功且收到回應（或逾時）後回傳封包；寫入失敗或斷線則 reject
+  async run(cmd) {
+    if (this.closed) throw new Error('已斷線');
+    const p = { ...cmd, packets: [], done: false };
+    const replied = new Promise(resolve => { p.resolve = resolve; });
+    this.pending = p; // 回應可能比寫入完成更早到，所以寫入前就要開始收
+    log('tx', cmd.tx, cmd.label || '');
+    let writeTimer;
+    try {
+      await Promise.race([
+        this.link.write(cmd.tx),
+        new Promise((_, reject) => { writeTimer = setTimeout(() => reject(new Error('寫入逾時')), WRITE_MS); }),
+      ]);
+    } catch (err) {
+      this.finish(p);
+      throw err;
+    } finally {
+      clearTimeout(writeTimer);
+    }
+    if (!p.done) p.timer = setTimeout(() => this.finish(p), cmd.timeout || (cmd.expect === null ? (cmd.wait || 400) : (cmd.multi ? 2500 : 1500)));
+    await replied;
+    await new Promise(r => setTimeout(r, 80));
+    if (this.closed) throw new Error('已斷線');
+    return p.packets;
+  }
+  // 回應不帶暫存器或組別，逾時後才到的回應會被當成下一條的結果，所以先等它到、丟掉再送下一條
+  dropLate(type) {
+    if (this.closed) return;
+    return new Promise(resolve => {
+      const done = () => { this.late = null; resolve(); };
+      this.late = { type, done, timer: setTimeout(done, LATE_MS) };
+    });
   }
   send(cmd) {
-    const run = () => new Promise((resolve, reject) => {
-      const p = { ...cmd, packets: [], resolve };
-      p.timer = setTimeout(() => this.finish(), cmd.timeout || (cmd.expect === null ? (cmd.wait || 400) : (cmd.multi ? 2500 : 1500)));
-      this.pending = p;
-      log('tx', cmd.tx, cmd.label || '');
-      this.link.write(cmd.tx).catch(err => {
-        clearTimeout(p.timer); clearTimeout(p.idle);
-        this.pending = null;
-        reject(err);
-      });
-    });
-    const r = this.chain.then(run);
-    this.chain = r.catch(() => {});
+    const r = this.chain.then(() => this.run(cmd));
+    const type = replyType(cmd.tx);
+    this.chain = r.then(pk => (type !== null && !pk.some(d => d[0] === type) ? this.dropLate(type) : undefined), () => {});
     return r;
   }
 }
@@ -750,9 +787,18 @@ class Device {
 // ---------- 小工具 ----------
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
+// 示範模式套用的裝置設定只放在記憶體，不能存成真機的設定
+const DEVICE_KEYS = ['mode', 'preset', 'custom', 'dc'];
+let demoSettings = null;
 const store = {
-  get(k, d) { try { const v = localStorage.getItem('dhilos.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem('dhilos.' + k, JSON.stringify(v)); } catch {} },
+  get(k, d) {
+    if (demoSettings && DEVICE_KEYS.includes(k)) return k in demoSettings ? demoSettings[k] : d;
+    try { const v = localStorage.getItem('dhilos.' + k); return v == null ? d : JSON.parse(v); } catch { return d; }
+  },
+  set(k, v) {
+    if (demoSettings && DEVICE_KEYS.includes(k)) { demoSettings[k] = v; return; }
+    try { localStorage.setItem('dhilos.' + k, JSON.stringify(v)); } catch {}
+  },
 };
 const fmt = (v, n = 1) => (v == null || isNaN(v)) ? '--' : v.toFixed(n);
 const minutes = m => m == null ? '--' : m === 65535 ? '—' : m >= 60 ? `${Math.floor(m / 60)} 小時 ${m % 60} 分` : `${m} 分鐘`;
@@ -796,7 +842,8 @@ function ask({ title, body, ok = '確定', danger = false }) {
 
 // ---------- 狀態與畫面 ----------
 let dev = null, link = null, busy = false, autoTimer = null;
-const S = { model: null, fw: null, flags: null, ports: {} };
+const emptyState = () => ({ model: null, fw: null, flags: null, ports: {}, soc: null, tte: null, ttf: null, fcc: null, avgI: null, btemp: null, pcb: null });
+const S = emptyState();
 const is150 = () => S.model >= 4;
 
 function parseFlags(d) {
@@ -953,6 +1000,7 @@ async function readHealth() {
   }
 }
 
+const PICK_HINT = $('#pick').textContent;
 function renderHistory(lo, hi) {
   const chart = $('#chart'), xlab = $('#xlab');
   const days = [];
@@ -1061,7 +1109,20 @@ function onDisconnected() {
   log('err', '已斷線');
   if (was) toast('已中斷連線');
 }
+// 清掉上一台裝置（或示範模式）留下的資料，並載入這次要用的設定
+function resetView() {
+  Object.assign(S, emptyState());
+  dcRequest = null;
+  ['soh', 'cycle', 'design', 'bhist', 'phist'].forEach(id => { $('#' + id).textContent = '--'; });
+  $('#sohText').textContent = ''; $('#sohBar').style.width = '0';
+  $('#chart').innerHTML = $('#xlab').innerHTML = ''; $('#chart').classList.remove('picked');
+  $('#pick').textContent = PICK_HINT;
+  $('#cmdResult').hidden = true;
+  loadSettings();
+  render();
+}
 async function connect(useMock) {
+  demoSettings = useMock ? {} : null;
   try {
     link = useMock ? new MockLink() : window.DhilosNative ? new NativeLink() : new BleLink();
     link.onDisconnect = onDisconnected;
@@ -1069,6 +1130,7 @@ async function connect(useMock) {
     const name = await link.connect();
     dev = new Device(link);
     dev.onStray = onStray;
+    resetView();
     setConnected(name);
     showTab(store.get('tab', 'status'));
     readStatus();
@@ -1095,7 +1157,6 @@ function showMode(m) {
   seg.classList.toggle('right', m === 0);
   $$('#modeSeg button').forEach(b => b.classList.toggle('sel', +b.dataset.mode === m));
 }
-showMode(store.get('mode', null));
 $$('#modeSeg button').forEach(b => b.onclick = async () => {
   const m = +b.dataset.mode;
   if (await sendWrite(C.mode(m), `已切換為 ${m ? 'UPS' : 'POWER BANK'} 模式`)) { store.set('mode', m); showMode(m); }
@@ -1105,7 +1166,6 @@ function showPreset(k) {
   $$('.preset').forEach(b => b.classList.toggle('sel', b.dataset.preset === k));
   $('#customBox').hidden = k !== 'custom';
 }
-showPreset(store.get('preset', null));
 $$('.preset').forEach(b => b.onclick = async () => {
   const k = b.dataset.preset;
   if (k === 'custom') { showPreset('custom'); return; }
@@ -1125,14 +1185,20 @@ function onRange() {
   $('#dcw').textContent = `${(v * a).toFixed(0)} W`;
   $('#customSum').innerHTML = `充到 ${$('#full').value}%<br>充電 ${(+$('#amp').value).toFixed(1)} A`;
 }
-const custom = store.get('custom', null);
-if (custom) { $('#full').value = custom.full; $('#amp').value = custom.amp; }
-const dcSaved = store.get('dc', null);
-if (dcSaved) { $('#dcv').value = dcSaved.v; $('#dca').value = dcSaved.a; }
 bind('full', v => v + '%');
 bind('amp', v => v.toFixed(1) + ' A');
 bind('dca', v => v.toFixed(1) + ' A');
 bind('dcv', v => v.toFixed(1) + ' V');
+function loadSettings() {
+  showMode(store.get('mode', null));
+  showPreset(store.get('preset', null));
+  const c = store.get('custom', null) || { full: 100, amp: 5 }, dc = store.get('dc', null) || { v: 12, a: 4 };
+  Object.entries({ full: c.full, amp: c.amp, dcv: dc.v, dca: dc.a }).forEach(([id, v]) => {
+    $('#' + id).value = v;
+    $('#' + id).dispatchEvent(new Event('input'));
+  });
+}
+loadSettings();
 
 $('#btnCustom').onclick = async () => {
   const c = { full: +$('#full').value, amp: +(+$('#amp').value).toFixed(1) };
