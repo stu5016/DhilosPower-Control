@@ -59,7 +59,7 @@ Android 可以用 Chrome 選單的「加到主畫面」，把網頁版當 App �
 
 | 型號碼 | 機型 | 埠 | 測試狀況 |
 |---|---|---|---|
-| 0、1 | 99C2 | USB-A、Type-C1（可輸入 / 輸出）、Type-C2、DC 輸出 | 這種埠配置的裝置已用 Android App 連線測試 |
+| 0、1 | 99C2 | USB-A、Type-C1（可輸入 / 輸出）、Type-C2、DC 輸出 | 這種埠配置的裝置已用 Android App 實測，v0.3.0 的充電剩餘時間也確認正常 |
 | 2、3 | AC 機型 | 未確認 | 未測試 |
 | 4、5 | 150C / 150C Plus | USB-A、Type-C、DC 輸出、DC 輸入 | 未測試 |
 
